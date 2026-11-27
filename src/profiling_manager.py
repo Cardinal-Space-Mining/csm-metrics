@@ -143,7 +143,7 @@ class ProfilingManager(Node):
                         # the label was not, in fact, new
                         self.get_logger().error(
                             f'Received duplicate label {notification.label} on thread {thread_idx}! The notification will be discarded.')
-                        return
+                        continue
                     else:
                         # the label is new, so add it to the stack
                         label_stack.append(label_idx)

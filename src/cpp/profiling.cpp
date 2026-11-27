@@ -40,6 +40,7 @@
 #include <csm_metrics/profiling.hpp>
 
 #include <mutex>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -71,6 +72,11 @@ using TraceNotificationsMsg = csm_metrics::msg::TraceNotifications;
 
 static rclcpp::Publisher<TraceNotificationsMsg>::SharedPtr notif_pub{nullptr};
 static std::hash<std::thread::id> thread_id_hash;
+// Subscriber presence is re-queried at most this often, so that notifications
+// cost almost nothing (no message fill, no publish) while nothing is listening.
+static constexpr uint64_t SUB_CHECK_PERIOD_NS = 1'000'000'000;
+static std::atomic<uint64_t> next_sub_check_ns{0};
+static std::atomic<bool> has_subs{false};
 #if USING_LOCAL_BUFFER
 thread_local TraceNotificationsMsg notif_buffer;
 #elif USING_SHARED_BUFFER
@@ -87,6 +93,30 @@ inline uint64_t getNs()
 }
 inline uint64_t getId() { return thread_id_hash(std::this_thread::get_id()); }
 
+// Returns true if the publisher exists and has at least one subscriber
+// (profiling manager, bag recorder, etc.).
+inline bool isActive()
+{
+    if (!notif_pub)
+    {
+        return false;
+    }
+
+    const uint64_t now = getNs();
+    uint64_t next = next_sub_check_ns.load(std::memory_order_relaxed);
+    if (now >= next &&
+        next_sub_check_ns.compare_exchange_strong(
+            next,
+            now + SUB_CHECK_PERIOD_NS,
+            std::memory_order_relaxed))
+    {
+        has_subs.store(
+            notif_pub->get_subscription_count() > 0,
+            std::memory_order_relaxed);
+    }
+    return has_subs.load(std::memory_order_relaxed);
+}
+
 inline void fillMsg(
     TraceNotificationMsg& msg,
     const char* label,
@@ -102,21 +132,29 @@ inline void fillMsg(
 void init(rclcpp::Node& node, const char* topic, const rclcpp::QoS& qos)
 {
     notif_pub = node.create_publisher<TraceNotificationsMsg>(topic, qos);
+    next_sub_check_ns.store(0, std::memory_order_relaxed);
+    has_subs.store(false, std::memory_order_relaxed);
 }
-void deinit() { notif_pub.reset(); }
+void deinit()
+{
+    notif_pub.reset();
+    has_subs.store(false, std::memory_order_relaxed);
+}
 
 void flush()
 {
-    if (!notif_pub)
-    {
-        return;
-    }
+    const bool active = isActive();
 #if USING_SHARED_BUFFER
     std::unique_lock<std::mutex> lock{buff_mtx};
 #endif
 #if USING_SHARED_BUFFER || USING_LOCAL_BUFFER
-    notif_pub->publish(notif_buffer);
+    if (active && !notif_buffer.notifications.empty())
+    {
+        notif_pub->publish(notif_buffer);
+    }
     notif_buffer.notifications.clear();
+#else
+    (void)active;
 #endif
 }
 void flush_local()
@@ -128,7 +166,7 @@ void flush_local()
 
 void notify_unbuffered(const char* label)
 {
-    if (!notif_pub)
+    if (!isActive())
     {
         return;
     }
@@ -139,7 +177,7 @@ void notify_unbuffered(const char* label)
 }
 void notify2_unbuffered(const char* label1, const char* label2)
 {
-    if (!notif_pub)
+    if (!isActive())
     {
         return;
     }
@@ -156,7 +194,7 @@ void notify2_unbuffered(const char* label1, const char* label2)
 
 void notify(const char* label, size_t buffering)
 {
-    if (!notif_pub)
+    if (!isActive())
     {
         return;
     }
@@ -177,7 +215,7 @@ void notify(const char* label, size_t buffering)
 }
 void notify2(const char* label1, const char* label2, size_t buffering)
 {
-    if (!notif_pub)
+    if (!isActive())
     {
         return;
     }
