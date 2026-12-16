@@ -51,7 +51,9 @@
     #include <cpuid.h>
 #endif
 
-#include <sys/sysinfo.h>
+#if defined(__APPLE__)
+    #include <libproc.h>
+#endif
 
 
 namespace csm
@@ -93,7 +95,9 @@ std::string cpuBrandString()
 
 size_t numProcessors()
 {
-    return get_nprocs_conf();  // additionally there is std::thread::hardware_concurrency() if you want to remain portable
+    // sysconf is POSIX (get_nprocs_conf() is glibc only)
+    const long num_configured = sysconf(_SC_NPROCESSORS_CONF);
+    return num_configured > 0 ? static_cast<size_t>(num_configured) : 1;
 }
 
 double cpuFreq(size_t p_num)
@@ -220,6 +224,24 @@ void ProcessStats::getMemAndThreads(
 {
     resident_set_mb = 0.;
     num_threads = 0;
+
+#if defined(__APPLE__)
+    // macOS has no /proc: the task info gives resident size and thread count
+    proc_taskinfo task_info{};
+    const int info_size = proc_pidinfo(
+        getpid(),
+        PROC_PIDTASKINFO,
+        0,
+        &task_info,
+        sizeof(task_info));
+    if (info_size == static_cast<int>(sizeof(task_info)))
+    {
+        resident_set_mb =
+            static_cast<double>(task_info.pti_resident_size) / 1000000.;
+        num_threads = static_cast<size_t>(task_info.pti_threadnum);
+    }
+    return;
+#endif
     std::string _buff;
     long rss = 0;
 
